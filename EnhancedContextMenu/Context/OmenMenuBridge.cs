@@ -1,7 +1,9 @@
 using System.Linq.Expressions;
 using System.Reflection;
 using System.Runtime.InteropServices;
+using System.Runtime.Loader;
 using System.Text;
+using Lumina.Text.ReadOnly;
 using Dalamud.Game.Text.SeStringHandling;
 using Dalamud.Hooking;
 using FFXIVClientStructs.FFXIV.Client.UI;
@@ -16,19 +18,19 @@ internal readonly record struct OmenView(string Title, OmenRow[] Rows, bool Focu
 /// <summary>
 /// Moves trailing OmenTools rows onto the side panel before the game builds the menu.
 /// A shorter copy is passed only when every extra row is a trailing suffix.
-/// The built list is not resized.
+/// The built list is not resized. Each loaded OmenTools is hooked from the inside.
 /// </summary>
 internal sealed unsafe class OmenMenuBridge : IDisposable
 {
     private readonly object _gate = new();
     private readonly IGameInteropProvider _interop;
     private readonly List<Page> _pages = [];
-    private Hook<RaptureAtkModule.Delegates.OpenAddon>? _open;
-    private Type? _managerType;
-    private Type? _serviceType;
-    private FieldInfo? _currentMenu;
+    private readonly List<Hook<RaptureAtkModule.Delegates.OpenAddon>> _opens = [];
+    private readonly HashSet<nint> _hooked = [];
+    private readonly HashSet<string> _rejected = [];
+    private List<Held>? _innerTaken;
+    private int _depth;
     private nint _addon;
-    private bool _installed;
     private bool _wasOpen;
     private bool _stopped;
     private bool _loggedTake;
@@ -86,7 +88,9 @@ internal sealed unsafe class OmenMenuBridge : IDisposable
     {
         _stopped = true;
         Clear();
-        _open?.Dispose();
+        foreach (var open in _opens)
+            open.Dispose();
+        _opens.Clear();
     }
 
     internal int Count
@@ -244,13 +248,21 @@ internal sealed unsafe class OmenMenuBridge : IDisposable
 
     private void Install()
     {
-        if (_installed)
-            return;
+        foreach (var manager in Managers())
+        {
+            try
+            {
+                HookManager(manager);
+            }
+            catch (Exception ex)
+            {
+                NoteReject(manager.GetType().Assembly, ex);
+            }
+        }
+    }
 
-        var manager = Manager();
-        if (manager == null)
-            return;
-
+    private void HookManager(object manager)
+    {
         var field = manager.GetType().GetField("OpenAddonHook", BindingFlags.Instance | BindingFlags.NonPublic);
         if (field == null)
             throw new NotSupportedException("OmenTools OpenAddon hook was not found.");
@@ -259,31 +271,53 @@ internal sealed unsafe class OmenMenuBridge : IDisposable
         if (hook == null)
             return;
 
-        if (hook.GetType().GetProperty("Original")?.GetValue(hook) is not Delegate original)
-            throw new NotSupportedException("OmenTools OpenAddon hook has no original call.");
-
-        var trampoline = Marshal.GetFunctionPointerForDelegate(original);
+        var trampoline = Trampoline(hook);
         var open = (nint)RaptureAtkModule.MemberFunctionPointers.OpenAddon;
         if (trampoline == 0 || trampoline == open)
             throw new NotSupportedException("OmenTools original call could not be hooked from the inside.");
 
-        _open = _interop.HookFromAddress<RaptureAtkModule.Delegates.OpenAddon>(trampoline, OnOpen);
+        if (!_hooked.Add(trampoline))
+            return;
+
+        var box = new Hook<RaptureAtkModule.Delegates.OpenAddon>?[1];
+        box[0] = _interop.HookFromAddress<RaptureAtkModule.Delegates.OpenAddon>(
+            trampoline,
+            (module, addonNameId, valueCount, values, eventInterface, a6, parentAddonId, depthLayer) =>
+                OnOpen(box[0]!, module, addonNameId, valueCount, values, eventInterface, a6, parentAddonId, depthLayer));
         try
         {
-            _open.Enable();
+            box[0]!.Enable();
         }
         catch
         {
-            _open.Dispose();
-            _open = null;
+            box[0]!.Dispose();
+            _hooked.Remove(trampoline);
             throw;
         }
 
-        _installed = true;
+        _opens.Add(box[0]!);
         PluginServices.Log.Information("OmenTools context menu hook is ready.");
     }
 
+    private static nint Trampoline(object hook)
+    {
+        var handle = hook.GetType().GetField("handle", BindingFlags.Instance | BindingFlags.NonPublic)?.GetValue(hook);
+        if (handle is nint ptr && ptr != 0)
+        {
+            var native = hook.GetType().Assembly.GetType("Dalamud.Hooking.Internal.SafetyHookNative");
+            var get = native?.GetMethod("GetTrampoline", BindingFlags.Static | BindingFlags.Public | BindingFlags.NonPublic);
+            if (get?.Invoke(null, [ptr]) is nint trampoline && trampoline != 0)
+                return trampoline;
+        }
+
+        if (hook.GetType().GetProperty("Original")?.GetValue(hook) is Delegate original)
+            return Marshal.GetFunctionPointerForDelegate(original);
+
+        return 0;
+    }
+
     private ushort OnOpen(
+        Hook<RaptureAtkModule.Delegates.OpenAddon> self,
         RaptureAtkModule* module,
         uint addonNameId,
         uint valueCount,
@@ -294,7 +328,7 @@ internal sealed unsafe class OmenMenuBridge : IDisposable
         int depthLayer)
     {
         if (_stopped || !C.Enabled || !IsContextMenu(module, addonNameId) || values == null || valueCount is < 8 or > 160)
-            return Call(module, addonNameId, valueCount, values, eventInterface, a6, parentAddonId, depthLayer);
+            return self.Original(module, addonNameId, valueCount, values, eventInterface, a6, parentAddonId, depthLayer);
 
         var copy = stackalloc AtkValue[(int)valueCount];
         var nextCount = valueCount;
@@ -310,45 +344,53 @@ internal sealed unsafe class OmenMenuBridge : IDisposable
             stripped = false;
         }
 
-        if (!stripped)
+        if (!stripped && _depth == 0)
             Clear();
 
-        var id = Call(
-            module,
-            addonNameId,
-            stripped ? nextCount : valueCount,
-            stripped ? copy : values,
-            eventInterface,
-            a6,
-            parentAddonId,
-            depthLayer);
-        if (stripped && taken != null)
+        _depth++;
+        ushort id;
+        try
         {
-            lock (_gate)
-            {
-                _pages.Clear();
-                _addon = 0;
-                _pages.Add(new Page("", false, taken));
-            }
+            id = self.Original(
+                module,
+                addonNameId,
+                stripped ? nextCount : valueCount,
+                stripped ? copy : values,
+                eventInterface,
+                a6,
+                parentAddonId,
+                depthLayer);
+        }
+        finally
+        {
+            _depth--;
+        }
 
-            BindAddon();
-            NoteTake();
+        // The last OmenTools in the chain owns the menu that stays open.
+        if (stripped && taken != null && _depth > 0)
+            _innerTaken = taken;
+        else if (_depth == 0)
+        {
+            var rows = _innerTaken ?? (stripped ? taken : null);
+            _innerTaken = null;
+            if (rows != null)
+                Commit(rows);
         }
 
         return id;
     }
 
-    private ushort Call(
-        RaptureAtkModule* module,
-        uint addonNameId,
-        uint valueCount,
-        AtkValue* values,
-        AtkModuleInterface.AtkEventInterface* eventInterface,
-        ulong a6,
-        ushort parentAddonId,
-        int depthLayer)
+    private void Commit(List<Held> rows)
     {
-        return _open!.Original(module, addonNameId, valueCount, values, eventInterface, a6, parentAddonId, depthLayer);
+        lock (_gate)
+        {
+            _pages.Clear();
+            _addon = 0;
+            _pages.Add(new Page("", false, rows));
+        }
+
+        BindAddon();
+        NoteTake();
     }
 
     private static bool IsContextMenu(RaptureAtkModule* module, uint addonNameId)
@@ -381,13 +423,43 @@ internal sealed unsafe class OmenMenuBridge : IDisposable
 
     private bool TryStrip(uint valueCount, AtkValue* values, AtkValue* copy, out uint nextCount, out List<Held>? taken)
     {
+        var blocked = false;
+        foreach (var manager in Managers())
+        {
+            try
+            {
+                if (TryStripMenu(manager, valueCount, values, copy, out nextCount, out taken, out var stay))
+                    return true;
+
+                blocked |= stay;
+            }
+            catch (Exception ex)
+            {
+                NoteReject(manager.GetType().Assembly, ex);
+            }
+        }
+
         nextCount = valueCount;
         taken = null;
-        var manager = Manager();
-        if (manager == null || _currentMenu == null)
-            return false;
+        if (blocked)
+            NoteStay("An OmenTools entry is not at the end of the menu.");
 
-        var frame = _currentMenu.GetValue(manager);
+        return false;
+    }
+
+    private bool TryStripMenu(
+        object manager,
+        uint valueCount,
+        AtkValue* values,
+        AtkValue* copy,
+        out uint nextCount,
+        out List<Held>? taken,
+        out bool stay)
+    {
+        nextCount = valueCount;
+        taken = null;
+        stay = false;
+        var frame = manager.GetType().GetField("currentMenu", BindingFlags.Instance | BindingFlags.NonPublic)?.GetValue(manager);
         if (frame == null)
             return false;
 
@@ -405,7 +477,7 @@ internal sealed unsafe class OmenMenuBridge : IDisposable
 
             if (Convert.ToInt32(Require(item, "Priority")) < 0)
             {
-                NoteStay("An OmenTools entry is not at the end of the menu.");
+                stay = true;
                 return false;
             }
 
@@ -491,8 +563,49 @@ internal sealed unsafe class OmenMenuBridge : IDisposable
         if (value.String.Value == null)
             return false;
 
-        row = ReadRow(Marshal.PtrToStringUTF8((nint)value.String.Value) ?? "");
-        return row.Visible.Length > 0;
+        var bytes = ReadCString((byte*)value.String.Value);
+        if (bytes.Length == 0)
+            return false;
+
+        string visible;
+        try
+        {
+            visible = new ReadOnlySeString(bytes).ExtractText();
+        }
+        catch (ArgumentException)
+        {
+            visible = Encoding.UTF8.GetString(bytes);
+        }
+
+        visible = Norm(visible);
+        if (visible.Length == 0)
+            return false;
+
+        SeString text;
+        try
+        {
+            text = SeString.Parse(bytes);
+            if (text.TextValue.Length == 0)
+                text = new SeStringBuilder().Append(visible).Build();
+        }
+        catch (ArgumentException)
+        {
+            text = new SeStringBuilder().Append(visible).Build();
+        }
+
+        row = new MenuRow(visible, text);
+        return true;
+    }
+
+    private static byte[] ReadCString(byte* text)
+    {
+        var length = 0;
+        while (text[length] != 0 && length < 1024)
+            length++;
+
+        var bytes = new byte[length];
+        Marshal.Copy((nint)text, bytes, 0, length);
+        return bytes;
     }
 
     private static void ClampSelection(ref AtkValue value, int count)
@@ -559,7 +672,7 @@ internal sealed unsafe class OmenMenuBridge : IDisposable
         _building = true;
         try
         {
-            var manager = Manager();
+            var manager = FindManager(submenu.GetType().Assembly);
             var args = manager == null ? null : CurrentArgs(manager);
             if (manager == null || args == null || Require(submenu, "Entries") is not System.Collections.IEnumerable entries)
                 return false;
@@ -640,7 +753,7 @@ internal sealed unsafe class OmenMenuBridge : IDisposable
         object? args;
         try
         {
-            args = MakeClickArgs();
+            args = MakeClickArgs(item);
         }
         catch (Exception ex)
         {
@@ -666,9 +779,9 @@ internal sealed unsafe class OmenMenuBridge : IDisposable
         return PageCount() > before || _pushFailed;
     }
 
-    private object? MakeClickArgs()
+    private object? MakeClickArgs(object item)
     {
-        var manager = Manager();
+        var manager = FindManager(item.GetType().Assembly);
         var source = manager == null ? null : CurrentArgs(manager);
         if (source == null)
             return null;
@@ -700,43 +813,53 @@ internal sealed unsafe class OmenMenuBridge : IDisposable
             _pushFailed = true;
     }
 
-    private object? Manager()
+    private IEnumerable<object> Managers()
     {
         if (_stopped)
+            yield break;
+
+        var seen = new HashSet<Assembly>();
+        foreach (var context in AssemblyLoadContext.All)
+        {
+            foreach (var assembly in context.Assemblies)
+            {
+                if (!seen.Add(assembly))
+                    continue;
+
+                if (!string.Equals(assembly.GetName().Name, "OmenTools", StringComparison.Ordinal))
+                    continue;
+
+                if (_rejected.Contains(assembly.FullName ?? assembly.GetName().Name ?? ""))
+                    continue;
+
+                object? manager;
+                try
+                {
+                    manager = FindManager(assembly);
+                }
+                catch (Exception ex)
+                {
+                    NoteReject(assembly, ex);
+                    continue;
+                }
+
+                if (manager != null)
+                    yield return manager;
+            }
+        }
+    }
+
+    private static object? FindManager(Assembly assembly)
+    {
+        var managerType = assembly.GetType("OmenTools.OmenService.ContextMenuManager");
+        var serviceType = assembly.GetType("OmenTools.DService");
+        if (managerType == null || serviceType == null)
             return null;
 
-        if (_managerType != null && _serviceType != null)
-        {
-            var cached = ReadManager(_serviceType, _managerType);
-            if (cached != null)
-                return cached;
-        }
+        if (managerType.GetField("currentMenu", BindingFlags.Instance | BindingFlags.NonPublic) == null)
+            throw new NotSupportedException("OmenTools context menu layout does not match this build.");
 
-        foreach (var assembly in AppDomain.CurrentDomain.GetAssemblies())
-        {
-            if (!string.Equals(assembly.GetName().Name, "OmenTools", StringComparison.Ordinal))
-                continue;
-
-            var managerType = assembly.GetType("OmenTools.OmenService.ContextMenuManager");
-            var serviceType = assembly.GetType("OmenTools.DService");
-            if (managerType == null || serviceType == null)
-                continue;
-
-            var manager = ReadManager(serviceType, managerType);
-            if (manager == null)
-                continue;
-
-            var field = managerType.GetField("currentMenu", BindingFlags.Instance | BindingFlags.NonPublic);
-            if (field == null)
-                throw new NotSupportedException("OmenTools context menu layout does not match this build.");
-
-            _managerType = managerType;
-            _serviceType = serviceType;
-            _currentMenu = field;
-            return manager;
-        }
-
-        return null;
+        return ReadManager(serviceType, managerType);
     }
 
     private static object? ReadManager(Type serviceType, Type managerType)
@@ -755,7 +878,6 @@ internal sealed unsafe class OmenMenuBridge : IDisposable
 
     private object? CurrentArgs(object manager) =>
         manager.GetType().GetField("currentArgs", BindingFlags.Instance | BindingFlags.NonPublic)?.GetValue(manager);
-
 
     private static string DisplayLabel(object manager, object item) => Norm(VisibleText(manager, item, false));
 
@@ -783,25 +905,13 @@ internal sealed unsafe class OmenMenuBridge : IDisposable
     private static bool HasSubmenu(object item) =>
         item.GetType().GetProperty("Submenu")?.GetValue(item) != null;
 
-    private readonly record struct MenuRow(string Visible, SeString Text);
-
-    private static MenuRow ReadRow(string raw)
+    private void NoteReject(Assembly assembly, Exception ex)
     {
-        if (raw.Length == 0)
-            return new MenuRow("", new SeString());
+        var name = assembly.FullName ?? assembly.GetName().Name ?? "OmenTools";
+        if (!_rejected.Add(name))
+            return;
 
-        if (!raw.Contains('\u0002'))
-            return new MenuRow(raw, new SeStringBuilder().Append(raw).Build());
-
-        try
-        {
-            var parsed = SeString.Parse(Encoding.UTF8.GetBytes(raw));
-            return new MenuRow(parsed.TextValue, parsed);
-        }
-        catch (ArgumentException)
-        {
-            return new MenuRow(raw, new SeStringBuilder().Append(raw).Build());
-        }
+        PluginServices.Log.Warning(ex, "OmenTools context menu path skipped this build.");
     }
 
     private nint AddonPtr()
@@ -929,6 +1039,8 @@ internal sealed unsafe class OmenMenuBridge : IDisposable
 
         return text;
     }
+
+    private readonly record struct MenuRow(string Visible, SeString Text);
 
     private sealed class Page
     {

@@ -7,6 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+## [1.1.1] - 2026-12-11
+
+### Changed
+
+- Supported the OmenTools context menu update
+
 ## [1.1.0] - 2026-10-07
 
 ### Added
@@ -69,7 +75,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 - Settings for enabling the plugin, UI language, and the panel header
 - `/enhancedcontextmenu` toggles the settings window
 
-[Unreleased]: https://github.com/exatrines/EnhancedContextMenu/compare/v1.1.0...HEAD
+[Unreleased]: https://github.com/exatrines/EnhancedContextMenu/compare/v1.1.1...HEAD
+[1.1.1]: https://github.com/exatrines/EnhancedContextMenu/compare/v1.1.0...v1.1.1
 [1.1.0]: https://github.com/exatrines/EnhancedContextMenu/compare/v1.0.0...v1.1.0
 [1.0.0]: https://github.com/exatrines/EnhancedContextMenu/compare/v0.3.1...v1.0.0
 [0.3.1]: https://github.com/exatrines/EnhancedContextMenu/compare/v0.3.0...v0.3.1
