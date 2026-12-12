@@ -28,6 +28,10 @@ internal sealed unsafe class OmenMenuBridge : IDisposable
     private readonly List<Hook<RaptureAtkModule.Delegates.OpenAddon>> _opens = [];
     private readonly HashSet<nint> _hooked = [];
     private readonly HashSet<string> _rejected = [];
+    private readonly List<WeakReference<Assembly>> _ready = [];
+    private int _assemblyCount = -1;
+    private long _nextLook;
+    private bool _pending;
     private List<Held>? _innerTaken;
     private int _depth;
     private nint _addon;
@@ -248,20 +252,54 @@ internal sealed unsafe class OmenMenuBridge : IDisposable
 
     private void Install()
     {
-        foreach (var manager in Managers())
+        var now = Environment.TickCount64;
+        if (now < _nextLook)
+            return;
+
+        _nextLook = now + 1000;
+        var count = CountAssemblies();
+        if (count == _assemblyCount && !_pending)
+            return;
+
+        _assemblyCount = count;
+        var pending = false;
+        foreach (var assembly in OmenAssemblies())
         {
+            if (IsReady(assembly))
+                continue;
+
+            object? manager;
             try
             {
-                HookManager(manager);
+                manager = FindManager(assembly);
             }
             catch (Exception ex)
             {
-                NoteReject(manager.GetType().Assembly, ex);
+                NoteReject(assembly, ex);
+                continue;
+            }
+
+            if (manager == null)
+            {
+                pending = true;
+                continue;
+            }
+
+            try
+            {
+                if (!HookManager(manager))
+                    pending = true;
+            }
+            catch (Exception ex)
+            {
+                NoteReject(assembly, ex);
             }
         }
+
+        _pending = pending;
     }
 
-    private void HookManager(object manager)
+    private bool HookManager(object manager)
     {
         var field = manager.GetType().GetField("OpenAddonHook", BindingFlags.Instance | BindingFlags.NonPublic);
         if (field == null)
@@ -269,15 +307,19 @@ internal sealed unsafe class OmenMenuBridge : IDisposable
 
         var hook = field.GetValue(manager);
         if (hook == null)
-            return;
+            return false;
 
         var trampoline = Trampoline(hook);
         var open = (nint)RaptureAtkModule.MemberFunctionPointers.OpenAddon;
         if (trampoline == 0 || trampoline == open)
             throw new NotSupportedException("OmenTools original call could not be hooked from the inside.");
 
+        var assembly = manager.GetType().Assembly;
         if (!_hooked.Add(trampoline))
-            return;
+        {
+            MarkReady(assembly);
+            return true;
+        }
 
         var box = new Hook<RaptureAtkModule.Delegates.OpenAddon>?[1];
         box[0] = _interop.HookFromAddress<RaptureAtkModule.Delegates.OpenAddon>(
@@ -296,7 +338,9 @@ internal sealed unsafe class OmenMenuBridge : IDisposable
         }
 
         _opens.Add(box[0]!);
+        MarkReady(assembly);
         PluginServices.Log.Information("OmenTools context menu hook is ready.");
+        return true;
     }
 
     private static nint Trampoline(object hook)
@@ -815,6 +859,26 @@ internal sealed unsafe class OmenMenuBridge : IDisposable
 
     private IEnumerable<object> Managers()
     {
+        foreach (var assembly in OmenAssemblies())
+        {
+            object? manager;
+            try
+            {
+                manager = FindManager(assembly);
+            }
+            catch (Exception ex)
+            {
+                NoteReject(assembly, ex);
+                continue;
+            }
+
+            if (manager != null)
+                yield return manager;
+        }
+    }
+
+    private IEnumerable<Assembly> OmenAssemblies()
+    {
         if (_stopped)
             yield break;
 
@@ -832,21 +896,44 @@ internal sealed unsafe class OmenMenuBridge : IDisposable
                 if (_rejected.Contains(assembly.FullName ?? assembly.GetName().Name ?? ""))
                     continue;
 
-                object? manager;
-                try
-                {
-                    manager = FindManager(assembly);
-                }
-                catch (Exception ex)
-                {
-                    NoteReject(assembly, ex);
-                    continue;
-                }
-
-                if (manager != null)
-                    yield return manager;
+                yield return assembly;
             }
         }
+    }
+
+    private static int CountAssemblies()
+    {
+        var count = 0;
+        foreach (var context in AssemblyLoadContext.All)
+        {
+            foreach (var _ in context.Assemblies)
+                count++;
+        }
+
+        return count;
+    }
+
+    private bool IsReady(Assembly assembly)
+    {
+        for (var i = _ready.Count - 1; i >= 0; i--)
+        {
+            if (!_ready[i].TryGetTarget(out var ready))
+            {
+                _ready.RemoveAt(i);
+                continue;
+            }
+
+            if (ReferenceEquals(ready, assembly))
+                return true;
+        }
+
+        return false;
+    }
+
+    private void MarkReady(Assembly assembly)
+    {
+        if (!IsReady(assembly))
+            _ready.Add(new WeakReference<Assembly>(assembly));
     }
 
     private static object? FindManager(Assembly assembly)

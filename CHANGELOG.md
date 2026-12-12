@@ -7,6 +7,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+### Fixed
+
+- Looking for OmenTools no longer walks every loaded assembly on each frame
+
 ## [1.1.1] - 2026-12-11
 
 ### Changed
