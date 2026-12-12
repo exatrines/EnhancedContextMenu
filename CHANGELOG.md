@@ -7,6 +7,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+## [1.1.2] - 2026-12-12
+
 ### Fixed
 
 - Looking for OmenTools no longer walks every loaded assembly on each frame
@@ -79,7 +81,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 - Settings for enabling the plugin, UI language, and the panel header
 - `/enhancedcontextmenu` toggles the settings window
 
-[Unreleased]: https://github.com/exatrines/EnhancedContextMenu/compare/v1.1.1...HEAD
+[Unreleased]: https://github.com/exatrines/EnhancedContextMenu/compare/v1.1.2...HEAD
+[1.1.2]: https://github.com/exatrines/EnhancedContextMenu/compare/v1.1.1...v1.1.2
 [1.1.1]: https://github.com/exatrines/EnhancedContextMenu/compare/v1.1.0...v1.1.1
 [1.1.0]: https://github.com/exatrines/EnhancedContextMenu/compare/v1.0.0...v1.1.0
 [1.0.0]: https://github.com/exatrines/EnhancedContextMenu/compare/v0.3.1...v1.0.0
